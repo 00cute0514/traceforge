@@ -34,6 +34,76 @@
     $("status-banner").classList.add("hidden");
   }
 
+  function truncateClean(val, maxLen = 160) {
+    const s = String(val ?? "").replace(/\s+/g, " ").trim();
+    if (s.length <= maxLen) return s;
+    let cut = s.slice(0, maxLen).trimEnd();
+    const lastSpace = cut.lastIndexOf(" ");
+    if (lastSpace > Math.floor(maxLen * 0.55)) {
+      cut = cut.slice(0, lastSpace).replace(/[,;:(]+$/, "").trimEnd();
+    }
+    return `${cut}...`;
+  }
+
+  function truncateBlock(val, maxLen = 1200) {
+    const s = String(val ?? "");
+    if (s.length <= maxLen) return s;
+    let cut = s.slice(0, maxLen).trimEnd();
+    const lastBreak = Math.max(cut.lastIndexOf("\n"), cut.lastIndexOf(" "));
+    if (lastBreak > Math.floor(maxLen * 0.7)) {
+      cut = cut.slice(0, lastBreak).trimEnd();
+    }
+    return `${cut}\n...`;
+  }
+
+  function extractSpanTargetFile(sp) {
+    const attrs = sp.attributes || {};
+    if (attrs["traceforge.target_file"]) {
+      return String(attrs["traceforge.target_file"]);
+    }
+    const rawIn = attrs["gen_ai.tool.call.arguments"] || attrs["gen_ai.tool.input"];
+    if (rawIn) {
+      try {
+        const obj = typeof rawIn === "string" ? JSON.parse(rawIn) : rawIn;
+        if (obj && (obj.file || obj.module)) {
+          return String(obj.file || obj.module);
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+    return "";
+  }
+
+  function formatOtelMessagesPreview(rawVal) {
+    if (!rawVal) return "";
+    let parsed = rawVal;
+    if (typeof rawVal === "string") {
+      try {
+        parsed = JSON.parse(rawVal);
+      } catch {
+        return rawVal;
+      }
+    }
+    if (Array.isArray(parsed)) {
+      return parsed
+        .map((m) => {
+          if (m && Array.isArray(m.parts)) {
+            const text = m.parts
+              .map((p) => (p && typeof p.content === "string" ? p.content : JSON.stringify(p)))
+              .join("\n");
+            return `[${m.role || "message"}] ${text}`;
+          }
+          if (m && typeof m.content === "string") {
+            return `[${m.role || m.type || "message"}] ${m.content}`;
+          }
+          return JSON.stringify(m, null, 2);
+        })
+        .join("\n\n");
+    }
+    return JSON.stringify(parsed, null, 2);
+  }
+
   async function apiFetch(path, opts = {}) {
     const res = await fetch(path, {
       headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
@@ -47,7 +117,10 @@
       data = { detail: text };
     }
     if (!res.ok) {
-      throw new Error(data.detail || `HTTP ${res.status}`);
+      const err = new Error(data.detail || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -75,13 +148,21 @@
   function updateDsnStatus(live) {
     const dot = $("live-dsn-dot");
     const status = $("live-dsn-status");
+    dot.classList.remove("live", "err");
     if (live && live.configured) {
-      dot.classList.add("live");
-      const httpInfo = live.last_http_status ? ` | last HTTP ${live.last_http_status}` : "";
-      const errInfo = live.last_error ? ` | ${live.last_error}` : "";
-      status.textContent = `Live Sentry Cloud + Local Relay (${live.masked_dsn})${httpInfo}${errInfo}`;
+      const hasErr = Boolean(live.last_error) || (Number(live.failed_count || 0) > 0 && Number(live.forwarded_count || 0) === 0);
+      if (hasErr) {
+        dot.classList.add("err");
+      } else {
+        dot.classList.add("live");
+      }
+      const fwdInfo = ` | forwarded ${formatInt(live.forwarded_count || 0)}`;
+      const httpInfo = live.last_http_status !== null && live.last_http_status !== undefined
+        ? ` | HTTP ${live.last_http_status}`
+        : "";
+      const errInfo = live.last_error ? ` | ERROR: ${live.last_error}` : "";
+      status.textContent = `Live Sentry Cloud + Local Relay (${live.masked_dsn})${fwdInfo}${httpInfo}${errInfo}`;
     } else {
-      dot.classList.remove("live");
       status.textContent = "Local Sentry Envelope Relay Active (paste free Sentry Developer DSN to stream live)";
     }
   }
@@ -247,11 +328,14 @@
         const st = opStyle(sp.op, sp.status);
         const sel = sp.span_id === state.selectedSpanId ? "selected" : "";
         const indent = sp.is_segment ? 0 : 14;
+        const targetFile = extractSpanTargetFile(sp);
+        const fileChip = targetFile ? `<span class="wf-file-chip">${esc(targetFile)}</span>` : "";
         return `
           <div class="wf-row ${sel}" data-span-id="${esc(sp.span_id)}" role="button" tabindex="0">
             <div class="wf-label" style="padding-left:${indent}px">
               <span class="wf-op-tag ${st.tag}">${esc(st.short)}</span>
-              <span class="wf-name" title="${esc(sp.name)}">${esc(sp.name)}</span>
+              <span class="wf-name" title="${esc(sp.name)}${targetFile ? ` (${esc(targetFile)})` : ""}">${esc(sp.name)}</span>
+              ${fileChip}
             </div>
             <div class="wf-track">
               <div class="wf-bar ${st.bar}" style="left:${sp.offset_pct}%; width:${sp.width_pct}%;"></div>
@@ -275,28 +359,33 @@
     $("insp-op").textContent = `${sp.op} | status=${sp.status}`;
 
     const attrs = sp.attributes || {};
+    const finishReasons = Array.isArray(attrs["gen_ai.response.finish_reasons"])
+      ? attrs["gen_ai.response.finish_reasons"].join(", ")
+      : attrs["gen_ai.response.finish_reasons"] || "-";
     const kvItems = [
       ["span_id", sp.span_id],
       ["parent_span_id", sp.parent_span_id || "(root segment)"],
       ["gen_ai.conversation.id", sp.conversation_id || "-"],
-      ["gen_ai.request.model", sp.model || "-"],
-      ["gen_ai.tool.name", sp.tool_name || "-"],
-      ["tokens (in / out / cached)", `${sp.input_tokens} / ${sp.output_tokens} / ${sp.cached_input_tokens}`],
-      ["duration_ms / offset_ms", `${sp.duration_ms.toFixed(2)} ms (+${sp.offset_ms.toFixed(2)} ms)`],
+      ["gen_ai.provider / response.model", `${attrs["gen_ai.provider.name"] || "-"} / ${attrs["gen_ai.response.model"] || sp.model || "-"}`],
+      ["gen_ai.tool.name / target", `${sp.tool_name || "-"}${extractSpanTargetFile(sp) ? ` (${extractSpanTargetFile(sp)})` : ""}`],
+      ["tokens (in / out / cache_read)", `${sp.input_tokens} / ${sp.output_tokens} / ${sp.cached_input_tokens}`],
+      ["duration_ms / finish_reasons", `${sp.duration_ms.toFixed(2)} ms | ${finishReasons}`],
       ["estimated_cost_usd", formatCost(sp.cost_usd)],
     ];
 
     let payloadSections = "";
     const payloadKeys = [
-      ["gen_ai.input.messages", "LLM Input Messages"],
-      ["gen_ai.output.messages", "LLM Output Messages"],
-      ["gen_ai.tool.input", "Tool Input Arguments"],
-      ["gen_ai.tool.output", "Raw Tool Output Payload"],
+      ["gen_ai.system_instructions", "System Instructions"],
+      ["gen_ai.input.messages", "LLM Input Messages (OTel parts)"],
+      ["gen_ai.output.messages", "LLM Output Messages (OTel parts)"],
+      ["gen_ai.tool.call.arguments", "Tool Input Arguments"],
+      ["gen_ai.tool.call.result", "Tool Call Result Payload"],
       ["error.message", "Captured Error"],
     ];
     for (const [k, label] of payloadKeys) {
-      if (attrs[k]) {
-        let pretty = String(attrs[k]);
+      const rawAttr = attrs[k] || (k === "gen_ai.tool.call.result" ? attrs["gen_ai.tool.output"] : "") || (k === "gen_ai.tool.call.arguments" ? attrs["gen_ai.tool.input"] : "");
+      if (rawAttr) {
+        let pretty = String(rawAttr);
         try {
           pretty = JSON.stringify(JSON.parse(pretty), null, 2);
         } catch {
@@ -409,11 +498,19 @@
           ${detail.spans
             .map((sp) => {
               const st = opStyle(sp.op, sp.status);
+              const targetFile = extractSpanTargetFile(sp);
+              const shortLabel = sp.op === "gen_ai.invoke_agent"
+                ? sp.name.replace("invoke_agent TraceForge Auditor ", "invoke_agent ")
+                : sp.op === "gen_ai.execute_tool" && targetFile
+                ? sp.tool_name || sp.name.replace("execute_tool ", "")
+                : sp.name;
+              const fileChip = targetFile ? `<span class="wf-file-chip">${esc(targetFile)}</span>` : "";
               return `
                 <div class="wf-row" style="padding:4px 6px;cursor:default;">
                   <div class="wf-label">
                     <span class="wf-op-tag ${st.tag}">${esc(st.short)}</span>
-                    <span class="wf-name">${esc(sp.name)}</span>
+                    <span class="wf-name" title="${esc(sp.name)}${targetFile ? ` (${esc(targetFile)})` : ""}">${esc(shortLabel)}</span>
+                    ${fileChip}
                   </div>
                   <div class="wf-track">
                     <div class="wf-bar ${st.bar}" style="left:${sp.offset_pct}%;width:${sp.width_pct}%;"></div>
@@ -482,7 +579,7 @@
             <td style="color:var(--crimson)">${esc(ev.exception_type)}</td>
             <td>${esc(ev.scenario || "-")} / ${esc(ev.mode || "-")}</td>
             <td>${esc((ev.trace_id || "").slice(0, 14))}</td>
-            <td>${esc(ev.exception_value.slice(0, 150))}</td>
+            <td title="${esc(ev.exception_value)}">${esc(truncateClean(ev.exception_value, 140))}</td>
           </tr>`
           )
           .join("")
@@ -552,8 +649,16 @@
         const attrs = s.attributes || {};
         const bodyText =
           s.op === "gen_ai.chat"
-            ? attrs["gen_ai.response.text"] || attrs["gen_ai.output.messages"] || ""
-            : attrs["gen_ai.tool.output"] || "";
+            ? formatOtelMessagesPreview(attrs["gen_ai.output.messages"] || attrs["gen_ai.response.text"] || "")
+            : String(attrs["gen_ai.tool.call.result"] || attrs["gen_ai.tool.output"] || "");
+        let prettyBody = bodyText;
+        if (s.op === "gen_ai.execute_tool") {
+          try {
+            prettyBody = JSON.stringify(JSON.parse(bodyText), null, 2);
+          } catch {
+            // keep plain text
+          }
+        }
         return `
           <div class="turn-card">
             <div class="turn-head">
@@ -563,7 +668,7 @@
               </div>
               <span class="muted">${s.duration_ms.toFixed(1)} ms | ${formatInt(s.input_tokens)} in / ${formatInt(s.output_tokens)} out</span>
             </div>
-            <pre class="code-block">${esc(String(bodyText).slice(0, 1200))}</pre>
+            <pre class="code-block">${esc(truncateBlock(prettyBody, 1200))}</pre>
           </div>
         `;
       })
@@ -606,6 +711,14 @@
       state.traces = tracesRes.traces || [];
 
       $("sdk-version-badge").textContent = `sentry-sdk ${health.sentry_sdk_version}`;
+      const provBadge = $("provider-mode-badge");
+      if (provBadge) {
+        const prov = (health.llm_provider || "deterministic").toLowerCase();
+        provBadge.textContent =
+          prov === "deterministic" || prov === "local-eval"
+            ? "Deterministic Benchmark"
+            : `Live LLM: ${prov}`;
+      }
       updateDsnStatus(health.live_sentry);
       renderKPIs();
       renderScenarioCards();
@@ -686,17 +799,33 @@
       const btn = $("btn-connect-dsn");
       btn.disabled = true;
       btn.textContent = "Verifying...";
+      hideBanner();
       try {
         const res = await apiFetch("./api/sentry/dsn", {
           method: "POST",
           body: JSON.stringify({ dsn, test_connection: true }),
         });
         updateDsnStatus(res.live_sentry);
-        $("dsn-input").value = "";
         await refreshAll(res.verification_trace_id);
-        showBanner(`Live Sentry DSN connected (${res.live_sentry.masked_dsn}) and test trace emitted.`, "ok");
+        const live = res.live_sentry || {};
+        const httpOk = typeof live.last_http_status === "number" && live.last_http_status >= 200 && live.last_http_status < 300;
+        if (Number(live.forwarded_count || 0) > 0 && httpOk && !live.last_error) {
+          $("dsn-input").value = "";
+          showBanner(
+            `Live Sentry DSN verified (${live.masked_dsn}): HTTP ${live.last_http_status}, ${live.forwarded_count} envelope(s) forwarded.`,
+            "ok"
+          );
+        } else {
+          showBanner(
+            `Live Sentry forwarding failed (HTTP ${live.last_http_status || 0}, forwarded=${live.forwarded_count || 0}): ${live.last_error || "No envelope acknowledged."}`,
+            "err"
+          );
+        }
       } catch (err) {
-        showBanner(`DSN configuration failed: ${err.message}`, "err");
+        if (err && err.data && err.data.live_sentry) {
+          updateDsnStatus(err.data.live_sentry);
+        }
+        showBanner(`DSN verification failed: ${err.message}`, "err");
       } finally {
         btn.disabled = false;
         btn.textContent = "Connect & Verify";

@@ -80,6 +80,7 @@ def scan_python_file_ast(
     exclude_generated: bool = False,
     max_bytes: int = 12_000,
     simulate_heavy_parse: bool = False,
+    attempt: int | None = None,
 ) -> dict[str, Any]:
     """Run real Python AST static analysis on a source file to detect release blockers."""
     name = file_path.name
@@ -98,8 +99,9 @@ def scan_python_file_ast(
     if enforce_size_limit and size > max_bytes:
         # Realistic error payload containing oversized diagnostic dump snippet
         preview = raw_bytes[:3200].decode("utf-8", errors="replace")
+        attempt_tag = f" [attempt={attempt}]" if attempt is not None else ""
         raise PayloadTooLargeError(
-            f"AST_PAYLOAD_LIMIT_EXCEEDED: {name} is {size} bytes (limit={max_bytes}). "
+            f"AST_PAYLOAD_LIMIT_EXCEEDED{attempt_tag}: {name} is {size:,} bytes (limit={max_bytes:,} bytes). "
             f"Raw context excerpt: {preview}"
         )
 

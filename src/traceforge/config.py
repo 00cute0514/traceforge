@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -72,14 +72,16 @@ def validate_sentry_dsn(dsn: str) -> tuple[bool, str]:
 
 @dataclass
 class TraceForgeConfig:
-    host: str = os.getenv("TRACEFORGE_HOST", "127.0.0.1")
-    port: int = int(os.getenv("TRACEFORGE_PORT", "8765"))
-    environment: str = os.getenv("TRACEFORGE_ENV", "production")
-    llm_provider: str = os.getenv("TRACEFORGE_LLM_PROVIDER", "local-eval")
-    model: str = os.getenv("TRACEFORGE_MODEL", "gpt-4o")
-    openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
-    openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-    live_sentry_dsn: str = os.getenv("SENTRY_DSN", "")
+    host: str = field(default_factory=lambda: os.getenv("TRACEFORGE_HOST", "127.0.0.1"))
+    port: int = field(default_factory=lambda: int(os.getenv("TRACEFORGE_PORT", "8765")))
+    environment: str = field(default_factory=lambda: os.getenv("TRACEFORGE_ENV", "production"))
+    llm_provider: str = field(default_factory=lambda: os.getenv("TRACEFORGE_LLM_PROVIDER", "deterministic"))
+    model: str = field(default_factory=lambda: os.getenv("TRACEFORGE_MODEL", "gpt-4o"))
+    openai_api_key: str = field(default_factory=lambda: os.getenv("OPENAI_API_KEY", ""))
+    openai_base_url: str = field(
+        default_factory=lambda: os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    )
+    live_sentry_dsn: str = field(default_factory=lambda: os.getenv("SENTRY_DSN", ""))
     target_repo: Path = DEFAULT_TARGET_REPO
     db_path: Path = DEFAULT_DB_PATH
 

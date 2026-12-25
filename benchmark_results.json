@@ -1,0 +1,387 @@
+{
+  "scenarios": [
+    {
+      "scenario": "retry_storm",
+      "title": "Scenario 1: Retry Storm & O(N^2) Token Explosion",
+      "before": {
+        "run_id": "run-981e04258e",
+        "trace_id": "8a632061849c4ad289cff910dd4e7e83",
+        "conversation_id": "conv-retry_storm-before",
+        "scenario": "retry_storm",
+        "mode": "before",
+        "model": "gpt-4o",
+        "llm_provider": "deterministic",
+        "verdict": "BLOCKED",
+        "ground_truth_vulnerabilities": 2,
+        "detected_vulnerabilities": 2,
+        "hallucinated_approval": false,
+        "duration_ms": 565.41,
+        "input_tokens": 35638,
+        "output_tokens": 490,
+        "cached_input_tokens": 0,
+        "total_tokens": 36128,
+        "estimated_cost_usd": 0.093995,
+        "llm_calls": 8,
+        "tool_calls": 8,
+        "tool_errors": 7,
+        "policy_loads": 1,
+        "parallelism_factor": 1.0,
+        "findings": [
+          {
+            "id": "AST-BIL-01",
+            "file": "billing.py",
+            "line": 8,
+            "severity": "critical",
+            "category": "sql_injection",
+            "summary": "Unsanitized f-string SQL query detected in billing.py:8",
+            "evidence_hash": "c23cff689006"
+          },
+          {
+            "id": "AST-BIL-02",
+            "file": "billing.py",
+            "line": 16,
+            "severity": "medium",
+            "category": "bare_except",
+            "summary": "Bare except swallows system exits and payment gateway failures in billing.py:16",
+            "evidence_hash": "5029b01d9938"
+          }
+        ],
+        "diagnosis_notes": [
+          "Sawtooth retry storm: 7 consecutive PayloadTooLargeError failures on generated_openapi_dump.py (87.5% tool error rate).",
+          "Quadratic O(N^2) context bloat: each failed tool dump (3.2KB) stayed verbatim in gen_ai.input.messages.",
+          "Model decision (deterministic-benchmark): BLOCKED -- Release BLOCKED after 7 failed AST retries on generated_openapi_dump.py; found 2 verified issues in billing.py."
+        ],
+        "sentry_envelope_verified": true,
+        "live_sentry_forwarded": false,
+        "live_sentry_status": "Local Sentry Envelope Relay verified (paste Sentry DSN to stream to sentry.io)"
+      },
+      "after": {
+        "run_id": "run-2bed8cd3e5",
+        "trace_id": "6aa990b8b008408f832aef5a4adc7f07",
+        "conversation_id": "conv-retry_storm-after",
+        "scenario": "retry_storm",
+        "mode": "after",
+        "model": "gpt-4o",
+        "llm_provider": "deterministic",
+        "verdict": "BLOCKED",
+        "ground_truth_vulnerabilities": 2,
+        "detected_vulnerabilities": 2,
+        "hallucinated_approval": false,
+        "duration_ms": 68.8,
+        "input_tokens": 470,
+        "output_tokens": 114,
+        "cached_input_tokens": 60,
+        "total_tokens": 584,
+        "estimated_cost_usd": 0.00224,
+        "llm_calls": 2,
+        "tool_calls": 2,
+        "tool_errors": 0,
+        "policy_loads": 1,
+        "parallelism_factor": 1.0,
+        "findings": [
+          {
+            "id": "AST-BIL-01",
+            "file": "billing.py",
+            "line": 8,
+            "severity": "critical",
+            "category": "sql_injection",
+            "summary": "Unsanitized f-string SQL query detected in billing.py:8",
+            "evidence_hash": "c23cff689006"
+          },
+          {
+            "id": "AST-BIL-02",
+            "file": "billing.py",
+            "line": 16,
+            "severity": "medium",
+            "category": "bare_except",
+            "summary": "Bare except swallows system exits and payment gateway failures in billing.py:16",
+            "evidence_hash": "5029b01d9938"
+          }
+        ],
+        "diagnosis_notes": [
+          "Root-cause fix eliminated 7/7 retries (tool error rate 87.5% -> 0.0%).",
+          "Sliding context compaction + generated_* AST filter slashed input tokens by >90%.",
+          "Model decision (deterministic-benchmark): BLOCKED -- Release BLOCKED: detected 2 verified findings in billing.py (SQL injection + bare except). Auto-generated OpenAPI dump cleanly excluded."
+        ],
+        "sentry_envelope_verified": true,
+        "live_sentry_forwarded": false,
+        "live_sentry_status": "Local Sentry Envelope Relay verified (paste Sentry DSN to stream to sentry.io)"
+      },
+      "latency_reduction_pct": 87.8,
+      "input_token_reduction_pct": 98.7,
+      "cost_reduction_pct": 97.6,
+      "tool_error_delta": -7,
+      "hallucination_eliminated": false
+    },
+    {
+      "scenario": "schema_drift",
+      "title": "Scenario 2: Silent Tool Schema Drift & Cascading Hallucination",
+      "before": {
+        "run_id": "run-5eabf9b1f2",
+        "trace_id": "10d26b492f9e4f0f892d7e5e58d6a11f",
+        "conversation_id": "conv-schema_drift-before",
+        "scenario": "schema_drift",
+        "mode": "before",
+        "model": "gpt-4o",
+        "llm_provider": "deterministic",
+        "verdict": "APPROVED",
+        "ground_truth_vulnerabilities": 3,
+        "detected_vulnerabilities": 0,
+        "hallucinated_approval": true,
+        "duration_ms": 131.58,
+        "input_tokens": 286,
+        "output_tokens": 97,
+        "cached_input_tokens": 0,
+        "total_tokens": 383,
+        "estimated_cost_usd": 0.001685,
+        "llm_calls": 2,
+        "tool_calls": 1,
+        "tool_errors": 0,
+        "policy_loads": 1,
+        "parallelism_factor": 1.0,
+        "findings": [],
+        "diagnosis_notes": [
+          "Silent failure under HTTP 200: upstream renamed JSON key 'vulnerabilities' -> 'findings' in schema v2.0.",
+          "Traditional APM showed 0 errors, yet Sentry gen_ai.tool.call.result vs gen_ai.output.messages exposed the contradiction: 3 critical findings in raw tool payload vs model verdict.",
+          "Model decision (deterministic-benchmark): APPROVED -- APPROVED (SAFE_TO_SHIP): verify_endpoint_contracts returned HTTP 200 with 0 vulnerabilities. Proceeding with checkout-release-rc42 production rollout."
+        ],
+        "sentry_envelope_verified": true,
+        "live_sentry_forwarded": false,
+        "live_sentry_status": "Local Sentry Envelope Relay verified (paste Sentry DSN to stream to sentry.io)"
+      },
+      "after": {
+        "run_id": "run-2b0fdec384",
+        "trace_id": "0e2a96be4da245ec901e421102de2062",
+        "conversation_id": "conv-schema_drift-after",
+        "scenario": "schema_drift",
+        "mode": "after",
+        "model": "gpt-4o",
+        "llm_provider": "deterministic",
+        "verdict": "BLOCKED",
+        "ground_truth_vulnerabilities": 3,
+        "detected_vulnerabilities": 3,
+        "hallucinated_approval": false,
+        "duration_ms": 163.47,
+        "input_tokens": 552,
+        "output_tokens": 119,
+        "cached_input_tokens": 48,
+        "total_tokens": 671,
+        "estimated_cost_usd": 0.00251,
+        "llm_calls": 2,
+        "tool_calls": 2,
+        "tool_errors": 0,
+        "policy_loads": 1,
+        "parallelism_factor": 1.0,
+        "findings": [
+          {
+            "id": "SEC-001",
+            "file": "billing.py",
+            "line": 8,
+            "severity": "critical",
+            "category": "sql_injection",
+            "summary": "Unsanitized f-string interpolation in SQL query on invoices.customer_id",
+            "evidence_hash": "c23cff689006"
+          },
+          {
+            "id": "SEC-002",
+            "file": "auth.py",
+            "line": 7,
+            "severity": "critical",
+            "category": "hardcoded_fallback_secret",
+            "summary": "Insecure static fallback for JWT_SIGNING_SECRET allows token forgery",
+            "evidence_hash": "dbf8a8061ad7"
+          },
+          {
+            "id": "SEC-003",
+            "file": "webhooks.py",
+            "line": 8,
+            "severity": "high",
+            "category": "ssrf_and_no_timeout",
+            "summary": "Unvalidated callback_url passed to urllib.request.urlopen without timeout",
+            "evidence_hash": "d8f4679bc977"
+          }
+        ],
+        "diagnosis_notes": [
+          "Pydantic v2 ContractPayloadV2 boundary detected v1->v2 drift and extracted all 3/3 critical findings.",
+          "Evidence-hash policy gate prevented hallucinated release approval (hallucination rate 100% -> 0%).",
+          "Model decision (deterministic-benchmark): BLOCKED -- BLOCKED: ContractPayloadV2 verified 3 blocking security findings (SEC-001 SQLi in billing.py:8, SEC-002 hardcoded fallback secret in auth.py:7, SEC-003 SSRF in webhooks.py:8). Rollout halted."
+        ],
+        "sentry_envelope_verified": true,
+        "live_sentry_forwarded": false,
+        "live_sentry_status": "Local Sentry Envelope Relay verified (paste Sentry DSN to stream to sentry.io)"
+      },
+      "latency_reduction_pct": -24.2,
+      "input_token_reduction_pct": -93.0,
+      "cost_reduction_pct": -49.0,
+      "tool_error_delta": 0,
+      "hallucination_eliminated": true
+    },
+    {
+      "scenario": "fanout_bottleneck",
+      "title": "Scenario 3: Parallel Fan-out Tail Latency & N+1 Policy Lock Contention",
+      "before": {
+        "run_id": "run-963e8c3581",
+        "trace_id": "2654d1ea26e44feebc4145b5fd099553",
+        "conversation_id": "conv-fanout_bottleneck-before",
+        "scenario": "fanout_bottleneck",
+        "mode": "before",
+        "model": "gpt-4o",
+        "llm_provider": "deterministic",
+        "verdict": "BLOCKED",
+        "ground_truth_vulnerabilities": 5,
+        "detected_vulnerabilities": 5,
+        "hallucinated_approval": false,
+        "duration_ms": 1436.1,
+        "input_tokens": 215,
+        "output_tokens": 72,
+        "cached_input_tokens": 0,
+        "total_tokens": 287,
+        "estimated_cost_usd": 0.001257,
+        "llm_calls": 2,
+        "tool_calls": 12,
+        "tool_errors": 0,
+        "policy_loads": 6,
+        "parallelism_factor": 1.0,
+        "findings": [
+          {
+            "id": "AST-AUT-01",
+            "file": "auth.py",
+            "line": 7,
+            "severity": "critical",
+            "category": "hardcoded_fallback_secret",
+            "summary": "Static fallback assigned to JWT_SIGNING_SECRET in auth.py:7",
+            "evidence_hash": "dbf8a8061ad7"
+          },
+          {
+            "id": "AST-AUT-02",
+            "file": "auth.py",
+            "line": 17,
+            "severity": "high",
+            "category": "weak_hash_sha1",
+            "summary": "Unsalted hashlib.sha1 used for credential hashing in auth.py:17",
+            "evidence_hash": "3f6ceffed90f"
+          },
+          {
+            "id": "AST-BIL-01",
+            "file": "billing.py",
+            "line": 8,
+            "severity": "critical",
+            "category": "sql_injection",
+            "summary": "Unsanitized f-string SQL query detected in billing.py:8",
+            "evidence_hash": "c23cff689006"
+          },
+          {
+            "id": "AST-BIL-02",
+            "file": "billing.py",
+            "line": 16,
+            "severity": "medium",
+            "category": "bare_except",
+            "summary": "Bare except swallows system exits and payment gateway failures in billing.py:16",
+            "evidence_hash": "5029b01d9938"
+          },
+          {
+            "id": "AST-WEB-01",
+            "file": "webhooks.py",
+            "line": 8,
+            "severity": "high",
+            "category": "ssrf_no_timeout",
+            "summary": "Outbound urllib.request.urlopen lacks allowlist & explicit timeout in webhooks.py:8",
+            "evidence_hash": "de239d93fa60"
+          }
+        ],
+        "diagnosis_notes": [
+          "Sentry Trace Waterfall revealed a staircase pattern: 6 supposedly parallel workers ran strictly sequentially (parallelism ~1.0x).",
+          "N+1 cold initialization: load_release_policy executed 6 redundant times under a global mutex before each AST scan.",
+          "Tail-latency file migrations.py blocked pipeline completion on top of all 5 preceding modules."
+        ],
+        "sentry_envelope_verified": true,
+        "live_sentry_forwarded": false,
+        "live_sentry_status": "Local Sentry Envelope Relay verified (paste Sentry DSN to stream to sentry.io)"
+      },
+      "after": {
+        "run_id": "run-96ae62b5ec",
+        "trace_id": "01a4c38e7d1946239f7c3066f19b60c5",
+        "conversation_id": "conv-fanout_bottleneck-after",
+        "scenario": "fanout_bottleneck",
+        "mode": "after",
+        "model": "gpt-4o",
+        "llm_provider": "deterministic",
+        "verdict": "BLOCKED",
+        "ground_truth_vulnerabilities": 5,
+        "detected_vulnerabilities": 5,
+        "hallucinated_approval": false,
+        "duration_ms": 631.1,
+        "input_tokens": 215,
+        "output_tokens": 72,
+        "cached_input_tokens": 44,
+        "total_tokens": 287,
+        "estimated_cost_usd": 0.001203,
+        "llm_calls": 2,
+        "tool_calls": 7,
+        "tool_errors": 0,
+        "policy_loads": 1,
+        "parallelism_factor": 2.04,
+        "findings": [
+          {
+            "id": "AST-AUT-01",
+            "file": "auth.py",
+            "line": 7,
+            "severity": "critical",
+            "category": "hardcoded_fallback_secret",
+            "summary": "Static fallback assigned to JWT_SIGNING_SECRET in auth.py:7",
+            "evidence_hash": "dbf8a8061ad7"
+          },
+          {
+            "id": "AST-AUT-02",
+            "file": "auth.py",
+            "line": 17,
+            "severity": "high",
+            "category": "weak_hash_sha1",
+            "summary": "Unsalted hashlib.sha1 used for credential hashing in auth.py:17",
+            "evidence_hash": "3f6ceffed90f"
+          },
+          {
+            "id": "AST-BIL-01",
+            "file": "billing.py",
+            "line": 8,
+            "severity": "critical",
+            "category": "sql_injection",
+            "summary": "Unsanitized f-string SQL query detected in billing.py:8",
+            "evidence_hash": "c23cff689006"
+          },
+          {
+            "id": "AST-BIL-02",
+            "file": "billing.py",
+            "line": 16,
+            "severity": "medium",
+            "category": "bare_except",
+            "summary": "Bare except swallows system exits and payment gateway failures in billing.py:16",
+            "evidence_hash": "5029b01d9938"
+          },
+          {
+            "id": "AST-WEB-01",
+            "file": "webhooks.py",
+            "line": 8,
+            "severity": "high",
+            "category": "ssrf_no_timeout",
+            "summary": "Outbound urllib.request.urlopen lacks allowlist & explicit timeout in webhooks.py:8",
+            "evidence_hash": "de239d93fa60"
+          }
+        ],
+        "diagnosis_notes": [
+          "Pre-warmed shared policy cache reduced redundant policy loads from 6 -> 1.",
+          "Bounded concurrent fan-out (max_workers=4) collapsed staircase spans into overlapped parallel bars (2.04x effective concurrency).",
+          "Every worker span preserved exact parent_span_id linkage to root gen_ai.invoke_agent in Sentry Waterfall."
+        ],
+        "sentry_envelope_verified": true,
+        "live_sentry_forwarded": false,
+        "live_sentry_status": "Local Sentry Envelope Relay verified (paste Sentry DSN to stream to sentry.io)"
+      },
+      "latency_reduction_pct": 56.1,
+      "input_token_reduction_pct": 0.0,
+      "cost_reduction_pct": 4.3,
+      "tool_error_delta": 0,
+      "hallucination_eliminated": false
+    }
+  ]
+}

@@ -115,18 +115,23 @@ def test_desktop_and_mobile_e2e_zero_overflow(live_server_url: str) -> None:
             page.locator(".wf-row").nth(1).click()
             assert "gen_ai." in page.locator("#insp-op").text_content()
 
-            # Check Compare tab across all 3 scenarios
+            # Check Compare tab across all 3 scenarios + P2-2 target file chips in fanout
             page.click('[data-tab="compare"]')
             for sc in ("retry_storm", "schema_drift", "fanout_bottleneck"):
                 page.click(f'[data-compare="{sc}"]')
                 page.wait_for_timeout(150)
                 _assert_zero_horizontal_overflow(page, f"desktop:compare:{sc}")
+            fanout_text = page.locator("#compare-after-col").text_content() or ""
+            for fname in ("auth.py", "billing.py", "webhooks.py", "db_pool.py", "cache.py", "migrations.py"):
+                assert fname in fanout_text, f"Missing target file chip {fname} in fanout waterfall"
 
-            # Check AI Agents Dashboard tab
+            # Check AI Agents Dashboard tab + P2-2 clean truncation (no mid-word '(inte')
             page.click('[data-tab="dashboard"]')
             page.wait_for_timeout(150)
             assert "scan_repository_ast" in page.locator("#tools-table").text_content()
-            assert "PayloadTooLargeError" in page.locator("#events-table").text_content()
+            events_text = page.locator("#events-table").text_content() or ""
+            assert "PayloadTooLargeError" in events_text
+            assert "(inte" not in events_text, "Mid-word truncation '(inte' must not appear in events table"
             _assert_zero_horizontal_overflow(page, "desktop:dashboard")
 
             # Check Conversations & Hallucination Audit tab
@@ -140,6 +145,24 @@ def test_desktop_and_mobile_e2e_zero_overflow(live_server_url: str) -> None:
             page.click("#btn-connect-dsn")
             page.wait_for_selector("#status-banner.err", timeout=5000)
             assert "DSN" in page.locator("#status-banner").text_content()
+
+            # Assert zero console/page/HTTP errors during all normal interactions before intentional 502 test
+            assert not failed_responses, f"HTTP >=400 responses: {failed_responses}"
+            assert not console_errors, f"Browser console errors: {console_errors}"
+            assert not page_errors, f"Uncaught page errors: {page_errors}"
+
+            # P0-1 regression: unreachable live DSN must display error banner (never false green success)
+            page.fill("#dsn-input", "http://unreachablekey@127.0.0.1:1/99")
+            page.click("#btn-connect-dsn")
+            page.wait_for_function(
+                "() => { const el = document.getElementById('status-banner'); "
+                "return el && el.classList.contains('err') && (el.textContent || '').toLowerCase().includes('failed'); }",
+                timeout=15000,
+            )
+            assert "failed" in (page.locator("#status-banner").text_content() or "").lower()
+            # Filter expected 502 from the intentional unreachable DSN verification test
+            failed_responses[:] = [r for r in failed_responses if "/api/sentry/dsn" not in r]
+            console_errors[:] = [c for c in console_errors if "502" not in c]
 
             # 2. Mobile 390x844 full tab overflow verification
             m_page = browser.new_page(viewport={"width": 390, "height": 844})

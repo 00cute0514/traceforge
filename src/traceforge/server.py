@@ -14,6 +14,7 @@ from .agent import SCENARIO_META, TraceForgeAuditor
 from .benchmark import run_full_benchmark
 from .config import TraceForgeConfig, mask_dsn
 from .envelope_ingest import TelemetryStore
+from .llm_backend import LLMProviderError
 from .models import AgentRunRequest, LiveDsnConfigRequest
 from .telemetry import get_active_transport, init_sentry_tracing
 
@@ -98,7 +99,7 @@ def create_app(
         }
 
     @app.post("/api/sentry/dsn")
-    async def configure_live_dsn(req: LiveDsnConfigRequest) -> dict[str, Any]:
+    async def configure_live_dsn(req: LiveDsnConfigRequest) -> Response:
         transport = get_active_transport()
         if transport is None:
             raise HTTPException(status_code=503, detail="Sentry transport not initialized")
@@ -108,11 +109,37 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if req.test_connection and status.get("configured"):
+            before_fwd = int(status.get("forwarded_count", 0))
             auditor = TraceForgeAuditor(cfg, store)
             test_run = auditor.run_scenario("schema_drift", "after", conversation_id="conv-dsn-verify")
             status = transport.get_live_status()
-            return {"live_sentry": status, "verification_trace_id": test_run.trace_id}
-        return {"live_sentry": status}
+            http_code = status.get("last_http_status")
+            forwarded_ok = (
+                int(status.get("forwarded_count", 0)) > before_fwd
+                and test_run.live_sentry_forwarded
+                and isinstance(http_code, int)
+                and 200 <= http_code < 300
+                and not status.get("last_error")
+            )
+            if not forwarded_ok:
+                err_msg = status.get("last_error") or "Upstream Sentry endpoint did not acknowledge envelope."
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "detail": f"Live Sentry forwarding failed (HTTP {http_code or 0}, forwarded={status.get('forwarded_count', 0)}): {err_msg}",
+                        "live_sentry": status,
+                        "verification_trace_id": test_run.trace_id,
+                    },
+                )
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "ok": True,
+                    "live_sentry": status,
+                    "verification_trace_id": test_run.trace_id,
+                },
+            )
+        return JSONResponse(status_code=200, content={"ok": True, "live_sentry": status})
 
     # ------------------------------------------------------------------
     # Agent Execution & 3-Scenario Benchmark API
@@ -120,18 +147,24 @@ def create_app(
     @app.post("/api/agent/run")
     async def run_single_scenario(req: AgentRunRequest) -> dict[str, Any]:
         auditor = TraceForgeAuditor(cfg, store)
-        summary = auditor.run_scenario(
-            req.scenario,
-            req.mode,
-            conversation_id=req.conversation_id,
-            model_override=req.model,
-        )
+        try:
+            summary = auditor.run_scenario(
+                req.scenario,
+                req.mode,
+                conversation_id=req.conversation_id,
+                model_override=req.model,
+            )
+        except LLMProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         return summary.model_dump()
 
     @app.post("/api/benchmark/run")
     async def run_benchmark_all(model: str | None = Query(default=None)) -> dict[str, Any]:
         auditor = TraceForgeAuditor(cfg, store)
-        diffs = run_full_benchmark(auditor, model_override=model)
+        try:
+            diffs = run_full_benchmark(auditor, model_override=model)
+        except LLMProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {
             "scenarios": [d.model_dump() for d in diffs],
             "dashboard": store.get_ai_agents_dashboard(),

@@ -11,6 +11,7 @@ import uvicorn
 from .benchmark import export_benchmark_report, run_standalone_benchmark
 from .config import TraceForgeConfig, mask_dsn
 from .server import create_app
+from .telemetry import get_active_transport
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,7 +39,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command in ("benchmark", "replay"):
         diffs = run_standalone_benchmark(live_dsn=args.dsn)
+        transport = get_active_transport()
+        live_status = transport.get_live_status() if transport else {}
         print(f"TraceForge Benchmark Complete | Live Sentry DSN: {mask_dsn(args.dsn) or 'Local Relay Only'}")
+        if args.dsn:
+            print(
+                f"Live Forwarding Status: forwarded={live_status.get('forwarded_count', 0)} | "
+                f"failed={live_status.get('failed_count', 0)} | "
+                f"last_http_status={live_status.get('last_http_status')} | "
+                f"last_error={live_status.get('last_error') or 'none'}"
+            )
         print("-" * 92)
         for d in diffs:
             print(
@@ -48,12 +58,24 @@ def main(argv: list[str] | None = None) -> int:
                 f"Cost: ${d.before.estimated_cost_usd:.5f} -> ${d.after.estimated_cost_usd:.5f} | "
                 f"ToolErr: {d.before.tool_errors} -> {d.after.tool_errors} | "
                 f"Hallucination: {d.before.hallucinated_approval} -> {d.after.hallucinated_approval} | "
-                f"EnvelopeOK: {d.before.sentry_envelope_verified and d.after.sentry_envelope_verified}"
+                f"EnvelopeOK: {d.before.sentry_envelope_verified and d.after.sentry_envelope_verified} | "
+                f"LiveFwd: {d.before.live_sentry_forwarded and d.after.live_sentry_forwarded}"
             )
             print(f"   Trace IDs: before={d.before.trace_id} | after={d.after.trace_id}")
         if args.out:
             export_benchmark_report(diffs, Path(args.out))
             print(f"Saved JSON report to {args.out}")
+        if args.dsn:
+            fwd_cnt = int(live_status.get("forwarded_count", 0))
+            last_http = live_status.get("last_http_status")
+            last_err = live_status.get("last_error")
+            if fwd_cnt <= 0 or last_err or not (isinstance(last_http, int) and 200 <= last_http < 300):
+                print(
+                    f"ERROR: Live Sentry DSN forwarding failed (forwarded={fwd_cnt}, "
+                    f"last_http_status={last_http}, error={last_err})",
+                    file=sys.stderr,
+                )
+                return 1
         return 0
 
     if args.command == "serve":

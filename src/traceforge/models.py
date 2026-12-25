@@ -46,6 +46,7 @@ class AgentRunSummary(BaseModel):
     scenario: ScenarioId
     mode: ModeId
     model: str
+    llm_provider: str = "deterministic"
     verdict: Literal["BLOCKED", "APPROVED", "FAILED"]
     ground_truth_vulnerabilities: int
     detected_vulnerabilities: int

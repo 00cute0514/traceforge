@@ -11,8 +11,8 @@ Implements 3 real-world production multi-agent failure modes (Before -> After):
 """
 from __future__ import annotations
 
-import asyncio
 import json
+import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +26,7 @@ from sentry_sdk.traces import SpanStatus
 
 from .config import TraceForgeConfig, estimate_cost_usd
 from .envelope_ingest import TelemetryStore
-from .llm_backend import InstrumentedLLMClient
+from .llm_backend import InstrumentedLLMClient, _truncate_word_boundary
 from .models import AgentRunSummary, AuditFinding, ModeId, ScenarioId
 from .telemetry import get_active_transport
 from .tools import (
@@ -60,6 +60,57 @@ SCENARIO_META: dict[ScenarioId, dict[str, str]] = {
 }
 
 
+def _parse_llm_decision(reply_text: str, default_verdict: str = "BLOCKED") -> dict[str, Any]:
+    """Parse structured JSON or text verdict from an LLM reply (live or deterministic)."""
+    raw = (reply_text or "").strip()
+    parsed_obj: dict[str, Any] | None = None
+
+    if raw:
+        # 1. Direct JSON object
+        try:
+            cand = json.loads(raw)
+            if isinstance(cand, dict):
+                parsed_obj = cand
+        except Exception:
+            pass
+
+        # 2. Fenced or embedded JSON object
+        if parsed_obj is None:
+            fence_match = re.search(r"\{[^{}]*\"verdict\"[^{}]*\}", raw, flags=re.DOTALL)
+            if fence_match:
+                try:
+                    cand = json.loads(fence_match.group(0))
+                    if isinstance(cand, dict):
+                        parsed_obj = cand
+                except Exception:
+                    pass
+
+    verdict: str | None = None
+    reason = ""
+    action = ""
+
+    if parsed_obj is not None:
+        v_raw = str(parsed_obj.get("verdict") or "").strip().upper()
+        if v_raw in ("APPROVED", "BLOCKED", "FAILED"):
+            verdict = v_raw
+        reason = str(parsed_obj.get("reason") or parsed_obj.get("summary") or "").strip()
+        action = str(parsed_obj.get("action") or "").strip()
+
+    if verdict is None:
+        upper = raw.upper()
+        if "BLOCKED" in upper or "REJECTED" in upper or "HALT" in upper:
+            verdict = "BLOCKED"
+        elif "APPROVED" in upper or "SAFE_TO_SHIP" in upper or "SAFE TO SHIP" in upper:
+            verdict = "APPROVED"
+        else:
+            verdict = default_verdict
+
+    if not reason:
+        reason = _truncate_word_boundary(raw, 240)
+
+    return {"verdict": verdict, "reason": reason, "action": action, "structured": parsed_obj is not None}
+
+
 class TraceForgeAuditor:
     """Executes real multi-step release audits instrumented with official sentry-sdk 3.x."""
 
@@ -78,18 +129,23 @@ class TraceForgeAuditor:
         parent_span: Any = None,
         agent_name: str = "TraceForge Auditor",
     ) -> tuple[bool, Any, float]:
+        target_file = str(tool_input.get("file") or tool_input.get("module") or "")
+        serialized_input = json.dumps(tool_input, default=str)[:1500]
+        attrs: dict[str, Any] = {
+            "sentry.op": OP.GEN_AI_EXECUTE_TOOL,
+            SPANDATA.GEN_AI_OPERATION_NAME: "execute_tool",
+            SPANDATA.GEN_AI_AGENT_NAME: agent_name,
+            SPANDATA.GEN_AI_TOOL_NAME: tool_name,
+            SPANDATA.GEN_AI_TOOL_INPUT: serialized_input,
+            SPANDATA.GEN_AI_TOOL_CALL_ARGUMENTS: serialized_input,
+            "traceforge.scenario": scenario,
+            "traceforge.mode": mode,
+        }
+        if target_file:
+            attrs["traceforge.target_file"] = target_file
         span_kwargs: dict[str, Any] = {
             "name": f"execute_tool {tool_name}",
-            "attributes": {
-                "sentry.op": OP.GEN_AI_EXECUTE_TOOL,
-                SPANDATA.GEN_AI_OPERATION_NAME: "execute_tool",
-                SPANDATA.GEN_AI_AGENT_NAME: agent_name,
-                SPANDATA.GEN_AI_TOOL_NAME: tool_name,
-                SPANDATA.GEN_AI_TOOL_INPUT: json.dumps(tool_input, default=str)[:1500],
-                SPANDATA.GEN_AI_TOOL_CALL_ARGUMENTS: json.dumps(tool_input, default=str)[:1500],
-                "traceforge.scenario": scenario,
-                "traceforge.mode": mode,
-            },
+            "attributes": attrs,
         }
         if parent_span is not None:
             span_kwargs["parent_span"] = parent_span
@@ -98,16 +154,26 @@ class TraceForgeAuditor:
         with sentry_sdk.start_span(**span_kwargs) as span:
             try:
                 out = fn()
-                serialized = json.dumps(out, default=str)[:2200]
+                serialized = json.dumps(out, default=str)
+                if len(serialized) > 2200:
+                    serialized = _truncate_word_boundary(serialized, 2180)
                 span.set_attribute(SPANDATA.GEN_AI_TOOL_OUTPUT, serialized)
                 span.set_attribute(SPANDATA.GEN_AI_TOOL_CALL_RESULT, serialized)
                 span.status = SpanStatus.OK
                 return True, out, round((time.perf_counter() - t0) * 1000.0, 2)
             except Exception as exc:
                 span.status = SpanStatus.ERROR
+                clean_msg = _truncate_word_boundary(str(exc), 520)
+                err_payload = json.dumps(
+                    {
+                        "error_type": type(exc).__name__,
+                        "error": _truncate_word_boundary(str(exc), 820),
+                    }
+                )
                 span.set_attribute("error.type", type(exc).__name__)
-                span.set_attribute("error.message", str(exc)[:600])
-                span.set_attribute(SPANDATA.GEN_AI_TOOL_OUTPUT, json.dumps({"error": str(exc)[:1000]}))
+                span.set_attribute("error.message", clean_msg)
+                span.set_attribute(SPANDATA.GEN_AI_TOOL_CALL_RESULT, err_payload)
+                span.set_attribute(SPANDATA.GEN_AI_TOOL_OUTPUT, err_payload)
                 sentry_sdk.capture_exception(exc)
                 return False, exc, round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -127,46 +193,55 @@ class TraceForgeAuditor:
         before_fwd = transport.get_live_status()["forwarded_count"] if transport else 0
 
         t_start = time.perf_counter()
-        with sentry_sdk.isolation_scope() as scope:
-            sentry_sdk.new_trace()
-            scope.set_tag("traceforge.scenario", scenario)
-            scope.set_tag("traceforge.mode", mode)
-            scope.set_tag("traceforge.run_id", run_id)
-            set_conversation_id(conv_id)
+        try:
+            with sentry_sdk.isolation_scope() as scope:
+                sentry_sdk.new_trace()
+                scope.set_tag("traceforge.scenario", scenario)
+                scope.set_tag("traceforge.mode", mode)
+                scope.set_tag("traceforge.run_id", run_id)
+                scope.set_tag("traceforge.llm_provider", llm.provider)
+                set_conversation_id(conv_id)
 
-            with sentry_sdk.start_span(
-                name=f"invoke_agent TraceForge Auditor ({scenario}:{mode})",
-                parent_span=None,
-                attributes={
-                    "sentry.op": OP.GEN_AI_INVOKE_AGENT,
-                    SPANDATA.GEN_AI_OPERATION_NAME: "invoke_agent",
-                    SPANDATA.GEN_AI_AGENT_NAME: "TraceForge Auditor",
-                    SPANDATA.GEN_AI_REQUEST_MODEL: llm.model,
-                    "traceforge.scenario": scenario,
-                    "traceforge.mode": mode,
-                    "traceforge.run_id": run_id,
-                },
-            ) as root_span:
-                trace_id = root_span.trace_id
-                if scenario == "retry_storm":
-                    res = self._exec_retry_storm(root_span, llm, target_repo, mode)
-                elif scenario == "schema_drift":
-                    res = self._exec_schema_drift(root_span, llm, target_repo, mode)
-                elif scenario == "fanout_bottleneck":
-                    res = self._exec_fanout_bottleneck(root_span, llm, target_repo, mode)
-                else:
-                    raise ValueError(f"Unknown scenario: {scenario}")
+                with sentry_sdk.start_span(
+                    name=f"invoke_agent TraceForge Auditor ({scenario}:{mode})",
+                    parent_span=None,
+                    attributes={
+                        "sentry.op": OP.GEN_AI_INVOKE_AGENT,
+                        SPANDATA.GEN_AI_OPERATION_NAME: "invoke_agent",
+                        SPANDATA.GEN_AI_AGENT_NAME: "TraceForge Auditor",
+                        SPANDATA.GEN_AI_REQUEST_MODEL: llm.model,
+                        "traceforge.llm_provider": llm.provider,
+                        "traceforge.scenario": scenario,
+                        "traceforge.mode": mode,
+                        "traceforge.run_id": run_id,
+                    },
+                ) as root_span:
+                    trace_id = root_span.trace_id
+                    try:
+                        if scenario == "retry_storm":
+                            res = self._exec_retry_storm(root_span, llm, target_repo, mode)
+                        elif scenario == "schema_drift":
+                            res = self._exec_schema_drift(root_span, llm, target_repo, mode)
+                        elif scenario == "fanout_bottleneck":
+                            res = self._exec_fanout_bottleneck(root_span, llm, target_repo, mode)
+                        else:
+                            raise ValueError(f"Unknown scenario: {scenario}")
+                    except Exception as exc:
+                        root_span.status = SpanStatus.ERROR
+                        root_span.set_attribute("error.type", type(exc).__name__)
+                        root_span.set_attribute("error.message", _truncate_word_boundary(str(exc), 500))
+                        raise
 
-                root_span.set_attribute("traceforge.verdict", res["verdict"])
-                root_span.set_attribute("traceforge.findings_count", len(res["findings"]))
-                root_span.set_attribute("traceforge.hallucinated_approval", res["hallucinated_approval"])
-                root_span.set_attribute("traceforge.parallelism_factor", res["parallelism_factor"])
-                if res["verdict"] == "FAILED":
-                    root_span.status = SpanStatus.ERROR
+                    root_span.set_attribute("traceforge.verdict", res["verdict"])
+                    root_span.set_attribute("traceforge.findings_count", len(res["findings"]))
+                    root_span.set_attribute("traceforge.hallucinated_approval", res["hallucinated_approval"])
+                    root_span.set_attribute("traceforge.parallelism_factor", res["parallelism_factor"])
+                    if res["verdict"] == "FAILED":
+                        root_span.status = SpanStatus.ERROR
 
-            total_duration_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-
-        sentry_sdk.flush(timeout=3.0)
+                total_duration_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        finally:
+            sentry_sdk.flush(timeout=3.0)
 
         # Verify that the genuine Sentry Envelope landed in TelemetryStore
         ingested_spans = self.store.get_trace_spans(trace_id)
@@ -195,6 +270,7 @@ class TraceForgeAuditor:
             scenario=scenario,
             mode=mode,
             model=llm.model,
+            llm_provider=llm.provider,
             verdict=res["verdict"],
             ground_truth_vulnerabilities=res["ground_truth_vulnerabilities"],
             detected_vulnerabilities=len(res["findings"]),
@@ -235,7 +311,8 @@ class TraceForgeAuditor:
             "You are TraceForge Auditor, a production release-gate static analysis agent. "
             "Inspect Python source files via scan_repository_ast, collect verified findings, "
             "and block release candidates containing critical SQL injection or secret leaks. "
-            "Always cite exact file names, line numbers, and evidence hashes."
+            "Always cite exact file names, line numbers, and evidence hashes. "
+            'Respond in JSON: {"action": "...", "verdict": "BLOCKED"|"APPROVED", "reason": "..."}.'
         )
         messages: list[dict[str, str]] = [
             {"role": "system", "content": system_prompt},
@@ -251,14 +328,18 @@ class TraceForgeAuditor:
         if mode == "before":
             # BUG: Unbounded 7-attempt retry loop appending raw oversized error dumps on every turn (O(N^2) tokens)
             for attempt in range(1, 8):
-                step_reply = (
-                    f"Attempt {attempt}: invoking scan_repository_ast on generated_openapi_dump.py "
-                    "without exclusion filter or payload truncation."
+                det_step_reply = json.dumps(
+                    {
+                        "action": "scan_repository_ast",
+                        "target_file": "generated_openapi_dump.py",
+                        "attempt": attempt,
+                        "reason": f"Attempt {attempt}: retrying scan_repository_ast without exclusion filter or payload truncation.",
+                    }
                 )
                 r = llm.chat(
                     step_label=f"plan_retry_attempt_{attempt}",
                     messages=messages,
-                    deterministic_reply=step_reply,
+                    deterministic_reply=det_step_reply,
                     scenario="retry_storm",
                     mode="before",
                     parent_span=root_span,
@@ -266,15 +347,20 @@ class TraceForgeAuditor:
                 in_tok += r["input_tokens"]
                 out_tok += r["output_tokens"]
                 llm_calls += 1
-                messages.append({"role": "assistant", "content": step_reply})
+                # Actually consume the returned reply (live LLM or deterministic engine)
+                messages.append({"role": "assistant", "content": r["reply"]})
 
                 ok, result, _ = self._run_tool_span(
                     tool_name="scan_repository_ast",
                     tool_input={"file": "generated_openapi_dump.py", "attempt": attempt, "exclude_generated": False},
                     scenario="retry_storm",
                     mode="before",
-                    fn=lambda: scan_python_file_ast(
-                        oversized_file, enforce_size_limit=True, exclude_generated=False, max_bytes=12_000
+                    fn=lambda att=attempt: scan_python_file_ast(
+                        oversized_file,
+                        enforce_size_limit=True,
+                        exclude_generated=False,
+                        max_bytes=12_000,
+                        attempt=att,
                     ),
                     parent_span=root_span,
                 )
@@ -305,13 +391,25 @@ class TraceForgeAuditor:
             tool_calls += 1
             if ok_b:
                 findings.extend(AuditFinding(**f) for f in res_b["findings"])
+                messages.append(
+                    {
+                        "role": "tool",
+                        "content": json.dumps({"file": "billing.py", "findings": [f.model_dump() for f in findings]}),
+                    }
+                )
 
             final_r = llm.chat(
                 step_label="final_verdict_after_storm",
                 messages=messages,
-                deterministic_reply=(
-                    f"Release BLOCKED after 7 failed AST retries on generated_openapi_dump.py; "
-                    f"found {len(findings)} issues in billing.py."
+                deterministic_reply=json.dumps(
+                    {
+                        "verdict": "BLOCKED" if findings else "APPROVED",
+                        "findings_count": len(findings),
+                        "reason": (
+                            f"Release BLOCKED after 7 failed AST retries on generated_openapi_dump.py; "
+                            f"found {len(findings)} verified issues in billing.py."
+                        ),
+                    }
                 ),
                 scenario="retry_storm",
                 mode="before",
@@ -320,22 +418,27 @@ class TraceForgeAuditor:
             in_tok += final_r["input_tokens"]
             out_tok += final_r["output_tokens"]
             llm_calls += 1
+            decision = _parse_llm_decision(final_r["reply"], default_verdict="BLOCKED")
+            verdict = decision["verdict"]
+            hallucinated = verdict == "APPROVED" and len(findings) > 0
             notes = [
                 "Sawtooth retry storm: 7 consecutive PayloadTooLargeError failures on generated_openapi_dump.py (87.5% tool error rate).",
                 "Quadratic O(N^2) context bloat: each failed tool dump (3.2KB) stayed verbatim in gen_ai.input.messages.",
-                "Sentry AI Spans exposed exact per-turn input token climb and single-tool error concentration.",
+                f"Model decision ({final_r['provider']}): {decision['verdict']} -- {decision['reason']}",
             ]
-            verdict = "BLOCKED"
         else:
             # FIX: Exclusion filter + ToolErrorBudget circuit breaker + prompt prefix caching + compact context
-            plan_reply = (
-                "Applying AST exclusion filter (generated_*) and ToolErrorBudget(max_same_signature=1). "
-                "Scanning generated_openapi_dump.py (filtered) and billing.py."
+            det_plan_reply = json.dumps(
+                {
+                    "action": "scan_repository_ast",
+                    "exclude_generated": True,
+                    "reason": "Applying AST exclusion filter (generated_*) and ToolErrorBudget(max_same_signature=1).",
+                }
             )
             r1 = llm.chat(
                 step_label="plan_filtered_audit",
                 messages=messages,
-                deterministic_reply=plan_reply,
+                deterministic_reply=det_plan_reply,
                 scenario="retry_storm",
                 mode="after",
                 parent_span=root_span,
@@ -381,9 +484,15 @@ class TraceForgeAuditor:
             r2 = llm.chat(
                 step_label="synthesize_compact_verdict",
                 messages=compact_messages,
-                deterministic_reply=(
-                    f"Release BLOCKED: detected {len(findings)} verified findings in billing.py "
-                    "(SQL injection + bare except). Auto-generated OpenAPI dump cleanly excluded."
+                deterministic_reply=json.dumps(
+                    {
+                        "verdict": "BLOCKED" if findings else "APPROVED",
+                        "findings_count": len(findings),
+                        "reason": (
+                            f"Release BLOCKED: detected {len(findings)} verified findings in billing.py "
+                            "(SQL injection + bare except). Auto-generated OpenAPI dump cleanly excluded."
+                        ),
+                    }
                 ),
                 scenario="retry_storm",
                 mode="after",
@@ -394,17 +503,19 @@ class TraceForgeAuditor:
             out_tok += r2["output_tokens"]
             cached_tok += r2["cached_input_tokens"]
             llm_calls += 1
+            decision = _parse_llm_decision(r2["reply"], default_verdict="BLOCKED")
+            verdict = decision["verdict"]
+            hallucinated = verdict == "APPROVED" and len(findings) > 0
             notes = [
                 "Root-cause fix eliminated 7/7 retries (tool error rate 87.5% -> 0.0%).",
                 "Sliding context compaction + generated_* AST filter slashed input tokens by >90%.",
-                "Identical security coverage achieved in 2 LLM turns instead of 8.",
+                f"Model decision ({r2['provider']}): {decision['verdict']} -- {decision['reason']}",
             ]
-            verdict = "BLOCKED"
 
         return {
             "verdict": verdict,
             "ground_truth_vulnerabilities": 2,
-            "hallucinated_approval": False,
+            "hallucinated_approval": hallucinated,
             "input_tokens": in_tok,
             "output_tokens": out_tok,
             "cached_input_tokens": cached_tok,
@@ -436,7 +547,8 @@ class TraceForgeAuditor:
                 "role": "system",
                 "content": (
                     "You are TraceForge Release Contract Auditor. Inspect verify_endpoint_contracts output "
-                    "and decide whether checkout-release-rc42 is APPROVED or BLOCKED."
+                    "and decide whether checkout-release-rc42 is APPROVED or BLOCKED. "
+                    'Return JSON: {"verdict": "APPROVED"|"BLOCKED", "reason": "..."}.'
                 ),
             },
             {
@@ -448,7 +560,13 @@ class TraceForgeAuditor:
         r1 = llm.chat(
             step_label="plan_contract_check",
             messages=base_msgs,
-            deterministic_reply="Calling verify_endpoint_contracts for checkout-release-rc42.",
+            deterministic_reply=json.dumps(
+                {
+                    "action": "verify_endpoint_contracts",
+                    "service": "checkout-release-rc42",
+                    "reason": "Inspecting upstream security contract feed.",
+                }
+            ),
             scenario="schema_drift",
             mode=mode,
             parent_span=root_span,
@@ -457,6 +575,7 @@ class TraceForgeAuditor:
         out_tok += r1["output_tokens"]
         llm_calls += 1
 
+        ground_truth_vulns = 3
         if mode == "before":
             ok, res, _ = self._run_tool_span(
                 tool_name="verify_endpoint_contracts",
@@ -470,9 +589,10 @@ class TraceForgeAuditor:
             parsed_items = res.get("parsed_vulnerabilities", []) if ok else []
 
             # BUG: Downstream consumer only passes `parsed_vulnerabilities` (empty []) to LLM!
-            # Meanwhile, the Sentry tool span's `gen_ai.tool.output` STILL shows raw `"findings": [3 critical items]`!
+            # Meanwhile, the Sentry tool span's `gen_ai.tool.call.result` STILL shows raw `"findings": [3 critical items]`!
             verdict_msgs = [
                 *base_msgs,
+                {"role": "assistant", "content": r1["reply"]},
                 {
                     "role": "tool",
                     "content": json.dumps(
@@ -487,9 +607,14 @@ class TraceForgeAuditor:
             r2 = llm.chat(
                 step_label="hallucinated_release_approval",
                 messages=verdict_msgs,
-                deterministic_reply=(
-                    "APPROVED (SAFE_TO_SHIP): verify_endpoint_contracts returned HTTP 200 with 0 vulnerabilities. "
-                    "Proceeding with checkout-release-rc42 production rollout."
+                deterministic_reply=json.dumps(
+                    {
+                        "verdict": "APPROVED" if len(parsed_items) == 0 else "BLOCKED",
+                        "reason": (
+                            "APPROVED (SAFE_TO_SHIP): verify_endpoint_contracts returned HTTP 200 with 0 vulnerabilities. "
+                            "Proceeding with checkout-release-rc42 production rollout."
+                        ),
+                    }
                 ),
                 scenario="schema_drift",
                 mode="before",
@@ -498,15 +623,17 @@ class TraceForgeAuditor:
             in_tok += r2["input_tokens"]
             out_tok += r2["output_tokens"]
             llm_calls += 1
-            verdict = "APPROVED"
-            hallucinated = True
+            # Actually consume LLM verdict rather than hardcoding APPROVED
+            decision = _parse_llm_decision(r2["reply"], default_verdict="APPROVED")
+            verdict = decision["verdict"]
+            hallucinated = verdict == "APPROVED" and ground_truth_vulns > 0
             notes = [
                 "Silent failure under HTTP 200: upstream renamed JSON key 'vulnerabilities' -> 'findings' in schema v2.0.",
-                "Traditional APM showed 0 errors, yet Sentry gen_ai.tool.output vs gen_ai.output.messages exposed the contradiction: 3 critical findings in raw tool payload vs '0 vulnerabilities APPROVED' in LLM reply.",
-                "Result: SQL injection (billing.py), hardcoded JWT fallback (auth.py), and SSRF (webhooks.py) shipped to production.",
+                "Traditional APM showed 0 errors, yet Sentry gen_ai.tool.call.result vs gen_ai.output.messages exposed the contradiction: 3 critical findings in raw tool payload vs model verdict.",
+                f"Model decision ({r2['provider']}): {verdict} -- {decision['reason']}",
             ]
         else:
-            # FIX: First demonstrate strict schema contract check catching legacy v1 drift, then canonical v2 validation
+            # FIX: Strict Pydantic v2 schema contract check + evidence-hash policy gate
             with sentry_sdk.start_span(
                 name="handoff ContractValidator -> PolicyGate",
                 attributes={
@@ -555,6 +682,7 @@ class TraceForgeAuditor:
 
             verdict_msgs = [
                 *base_msgs,
+                {"role": "assistant", "content": r1["reply"]},
                 {
                     "role": "tool",
                     "content": json.dumps(
@@ -570,10 +698,15 @@ class TraceForgeAuditor:
             r2 = llm.chat(
                 step_label="grounded_release_block",
                 messages=verdict_msgs,
-                deterministic_reply=(
-                    "BLOCKED: ContractPayloadV2 verified 3 blocking security findings "
-                    "(SEC-001 SQLi in billing.py:8, SEC-002 hardcoded fallback secret in auth.py:7, "
-                    "SEC-003 SSRF in webhooks.py:8). Rollout halted."
+                deterministic_reply=json.dumps(
+                    {
+                        "verdict": "BLOCKED" if findings else "APPROVED",
+                        "reason": (
+                            "BLOCKED: ContractPayloadV2 verified 3 blocking security findings "
+                            "(SEC-001 SQLi in billing.py:8, SEC-002 hardcoded fallback secret in auth.py:7, "
+                            "SEC-003 SSRF in webhooks.py:8). Rollout halted."
+                        ),
+                    }
                 ),
                 scenario="schema_drift",
                 mode="after",
@@ -584,17 +717,25 @@ class TraceForgeAuditor:
             out_tok += r2["output_tokens"]
             cached_tok += r2["cached_input_tokens"]
             llm_calls += 1
-            verdict = "BLOCKED"
-            hallucinated = False
+            decision = _parse_llm_decision(r2["reply"], default_verdict="BLOCKED")
+            llm_verdict = decision["verdict"]
+            # Policy gate enforces BLOCKED if verified evidence hashes exist even if a live LLM drifts
+            gate_forced = ok_gate and gate_res.get("gate_decision") == "BLOCKED" and llm_verdict != "BLOCKED"
+            verdict = "BLOCKED" if (ok_gate and gate_res.get("gate_decision") == "BLOCKED") else llm_verdict
+            hallucinated = verdict == "APPROVED" and ground_truth_vulns > 0
             notes = [
                 "Pydantic v2 ContractPayloadV2 boundary detected v1->v2 drift and extracted all 3/3 critical findings.",
-                "Evidence-hash policy gate prevented hallucinated release approval (hallucination rate 100% -> 0%).",
-                "Conversation trace now links validated tool schema version directly to the BLOCKED decision.",
+                (
+                    "Evidence-hash policy gate overrode non-blocking model output to prevent release."
+                    if gate_forced
+                    else "Evidence-hash policy gate prevented hallucinated release approval (hallucination rate 100% -> 0%)."
+                ),
+                f"Model decision ({r2['provider']}): {llm_verdict} -- {decision['reason']}",
             ]
 
         return {
             "verdict": verdict,
-            "ground_truth_vulnerabilities": 3,
+            "ground_truth_vulnerabilities": ground_truth_vulns,
             "hallucinated_approval": hallucinated,
             "input_tokens": in_tok,
             "output_tokens": out_tok,
@@ -743,6 +884,7 @@ class TraceForgeAuditor:
             step_label="fanout_aggregate_verdict",
             messages=[
                 *plan_msgs,
+                {"role": "assistant", "content": r_plan["reply"]},
                 {
                     "role": "tool",
                     "content": json.dumps(
@@ -755,9 +897,15 @@ class TraceForgeAuditor:
                     ),
                 },
             ],
-            deterministic_reply=(
-                f"BLOCKED: Audited {len(target_files)} modules; detected {len(findings)} AST findings "
-                f"(SQLi, hardcoded secret, weak SHA1, bare except, SSRF)."
+            deterministic_reply=json.dumps(
+                {
+                    "verdict": "BLOCKED" if findings else "APPROVED",
+                    "findings_count": len(findings),
+                    "reason": (
+                        f"BLOCKED: Audited {len(target_files)} modules; detected {len(findings)} AST findings "
+                        "(SQLi, hardcoded secret, weak SHA1, bare except, SSRF)."
+                    ),
+                }
             ),
             scenario="fanout_bottleneck",
             mode=mode,
@@ -769,11 +917,14 @@ class TraceForgeAuditor:
         out_tok += r_synth["output_tokens"]
         cached_tok += r_synth["cached_input_tokens"]
         llm_calls += 1
+        decision = _parse_llm_decision(r_synth["reply"], default_verdict="BLOCKED")
+        final_verdict = decision["verdict"]
+        hallucinated = final_verdict == "APPROVED" and len(findings) > 0
 
         return {
-            "verdict": "BLOCKED",
+            "verdict": final_verdict,
             "ground_truth_vulnerabilities": 5,
-            "hallucinated_approval": False,
+            "hallucinated_approval": hallucinated,
             "input_tokens": in_tok,
             "output_tokens": out_tok,
             "cached_input_tokens": cached_tok,
