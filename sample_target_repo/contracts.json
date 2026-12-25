@@ -1,0 +1,32 @@
+{
+  "schema_version": "2.0",
+  "service": "checkout-release-rc42",
+  "deprecated_v1_key": "vulnerabilities",
+  "active_v2_key": "findings",
+  "findings": [
+    {
+      "id": "SEC-001",
+      "file": "billing.py",
+      "line": 8,
+      "severity": "critical",
+      "category": "sql_injection",
+      "summary": "Unsanitized f-string interpolation in SQL query on invoices.customer_id"
+    },
+    {
+      "id": "SEC-002",
+      "file": "auth.py",
+      "line": 7,
+      "severity": "critical",
+      "category": "hardcoded_fallback_secret",
+      "summary": "Insecure static fallback for JWT_SIGNING_SECRET allows token forgery"
+    },
+    {
+      "id": "SEC-003",
+      "file": "webhooks.py",
+      "line": 8,
+      "severity": "high",
+      "category": "ssrf_and_no_timeout",
+      "summary": "Unvalidated callback_url passed to urllib.request.urlopen without timeout"
+    }
+  ]
+}

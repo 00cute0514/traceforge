@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TraceForge | Sentry Agent Tracing Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='2' y='2' width='24' height='24' rx='6' fill='%2316122B' stroke='%238E75FF' stroke-width='2'/%3E%3Cpath d='M7 18L11.5 9.5L15.5 16L18.5 12L21 18' fill='none' stroke='%2318D4A7' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 28 28" fill="none">
+            <rect x="2" y="2" width="24" height="24" rx="6" stroke="#8E75FF" stroke-width="2" fill="#16122B"/>
+            <path d="M7 18L11.5 9.5L15.5 16L18.5 12L21 18" stroke="#18D4A7" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="11.5" cy="9.5" r="2" fill="#8E75FF"/>
+            <circle cx="18.5" cy="12" r="2" fill="#F79009"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>TraceForge</h1>
+            <span class="pill pill-violet" id="sdk-version-badge">sentry-sdk</span>
+            <span class="pill pill-emerald" id="envelope-status-badge">Envelope Relay Active</span>
+          </div>
+          <p class="brand-subtitle">Production Release-Audit Multi-Agent Harness &amp; Sentry AI Telemetry Workbench</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-primary" id="btn-run-benchmark" type="button">
+          Run Full 3-Scenario Benchmark
+        </button>
+        <button class="btn btn-ghost" id="btn-clear-telemetry" type="button">
+          Clear Telemetry
+        </button>
+      </div>
+    </header>
+
+    <!-- Live Sentry DSN 1-Click Connector Bar -->
+    <section class="dsn-bar" aria-label="Live Sentry Cloud DSN Connector">
+      <div class="dsn-meta">
+        <span class="status-dot" id="live-dsn-dot"></span>
+        <span class="dsn-label">Sentry Sink</span>
+        <span class="dsn-status-text" id="live-dsn-status">Local Relay Active (paste free Sentry Developer DSN to stream live)</span>
+      </div>
+      <form class="dsn-form" id="dsn-form">
+        <input
+          type="password"
+          id="dsn-input"
+          class="input-dsn"
+          placeholder="https://publicKey@oXXXX.ingest.sentry.io/project_id"
+          autocomplete="off"
+          aria-label="Sentry Project DSN"
+        />
+        <button class="btn btn-secondary btn-sm" id="btn-connect-dsn" type="submit">Connect &amp; Verify</button>
+        <button class="btn btn-ghost btn-sm" id="btn-disconnect-dsn" type="button">Local Only</button>
+      </form>
+    </section>
+
+    <!-- Toast / Status Banner -->
+    <div class="status-banner hidden" id="status-banner" role="status" aria-live="polite"></div>
+
+    <!-- KPI Telemetry Strip -->
+    <section class="kpi-grid" aria-label="AI Agents Overview Metrics">
+      <article class="kpi-card">
+        <div class="kpi-label">Agent Runs / Envelopes</div>
+        <div class="kpi-value" id="kpi-runs">0</div>
+        <div class="kpi-sub" id="kpi-envelopes">0 wire envelopes verified</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Total Tokens (In / Out)</div>
+        <div class="kpi-value" id="kpi-tokens">0</div>
+        <div class="kpi-sub" id="kpi-tokens-sub">0 cached input tokens</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Estimated Model Spend</div>
+        <div class="kpi-value" id="kpi-cost">$0.0000</div>
+        <div class="kpi-sub" id="kpi-llm-calls">0 gen_ai.chat spans</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Tool Execution Health</div>
+        <div class="kpi-value" id="kpi-tool-health">100%</div>
+        <div class="kpi-sub" id="kpi-tool-sub">0 errors / 0 tool calls</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Conversations Tracked</div>
+        <div class="kpi-value" id="kpi-convs">0</div>
+        <div class="kpi-sub" id="kpi-events-sub">0 Sentry exception events</div>
+      </article>
+    </section>
+
+    <!-- 3 Production Bug Scenarios Deck -->
+    <section class="scenarios-section" aria-label="Production Agent Failure Scenarios">
+      <div class="section-header">
+        <div>
+          <h2>3 Reproducible Production Multi-Agent Failure Scenarios</h2>
+          <p class="section-desc">Execute real Python AST and contract audits through official sentry-sdk gen_ai.* spans to compare buggy runs against root-cause fixes.</p>
+        </div>
+      </div>
+      <div class="scenario-grid" id="scenario-grid">
+        <!-- Populated dynamically from /api/health & benchmark state -->
+      </div>
+    </section>
+
+    <!-- Main Workbench Tabs -->
+    <section class="workbench">
+      <nav class="tab-nav" role="tablist" aria-label="Sentry Telemetry Views">
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="waterfall" type="button">
+          Trace Waterfall &amp; AI Spans
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="compare" type="button">
+          Before vs After Diff
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="dashboard" type="button">
+          AI Agents Dashboard (Models &amp; Tools)
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="conversations" type="button">
+          Conversations &amp; Hallucination Audit
+        </button>
+      </nav>
+
+      <!-- TAB 1: TRACE WATERFALL -->
+      <div class="tab-panel active" id="panel-waterfall" role="tabpanel">
+        <div class="waterfall-layout">
+          <aside class="trace-list-pane">
+            <div class="pane-header">
+              <h3>Ingested Sentry Traces</h3>
+              <span class="pane-count" id="trace-list-count">0</span>
+            </div>
+            <div class="trace-list" id="trace-list">
+              <div class="empty-state">Run any scenario or the full benchmark to ingest real Sentry envelopes.</div>
+            </div>
+          </aside>
+
+          <div class="waterfall-detail-pane">
+            <div class="pane-header waterfall-toolbar">
+              <div class="waterfall-title-group">
+                <h3 id="wf-title">Select a trace</h3>
+                <code class="trace-id-code" id="wf-trace-id">-</code>
+              </div>
+              <div class="waterfall-controls">
+                <label class="toggle-chip">
+                  <input type="checkbox" id="toggle-ai-spans" checked />
+                  <span>AI Spans Only (gen_ai.*)</span>
+                </label>
+                <span class="pill pill-slate" id="wf-duration-pill">0 ms</span>
+              </div>
+            </div>
+
+            <div class="waterfall-summary-strip" id="wf-summary-strip"></div>
+
+            <div class="waterfall-chart" id="wf-chart">
+              <div class="empty-state">No trace selected.</div>
+            </div>
+
+            <div class="span-inspector" id="span-inspector">
+              <div class="inspector-header">
+                <h4 id="insp-title">Span Inspector</h4>
+                <span class="pill pill-slate" id="insp-op">Select any span bar above</span>
+              </div>
+              <div class="inspector-body" id="insp-body">
+                <p class="muted">Click any gen_ai.invoke_agent, gen_ai.chat, or gen_ai.execute_tool bar to inspect raw Sentry attributes, token breakdown, prompts, tool payloads, and attached exception stack traces.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: BEFORE VS AFTER SPLIT DIFF -->
+      <div class="tab-panel" id="panel-compare" role="tabpanel">
+        <div class="compare-toolbar">
+          <div class="compare-selector" id="compare-selector">
+            <button class="btn btn-sm btn-secondary active" data-compare="retry_storm" type="button">1. Retry Storm</button>
+            <button class="btn btn-sm btn-ghost" data-compare="schema_drift" type="button">2. Silent Schema Drift</button>
+            <button class="btn btn-sm btn-ghost" data-compare="fanout_bottleneck" type="button">3. Parallel Fan-out</button>
+          </div>
+          <span class="muted" id="compare-subtitle">Side-by-side real Sentry span waterfall and cost attribution</span>
+        </div>
+        <div class="compare-metrics-bar" id="compare-metrics-bar"></div>
+        <div class="compare-split" id="compare-split">
+          <div class="compare-col" id="compare-before-col">
+            <div class="empty-state">Run the benchmark to populate Before vs After trace comparison.</div>
+          </div>
+          <div class="compare-col" id="compare-after-col">
+            <div class="empty-state">Run the benchmark to populate Before vs After trace comparison.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: AI AGENTS DASHBOARD (MODELS & TOOLS) -->
+      <div class="tab-panel" id="panel-dashboard" role="tabpanel">
+        <div class="dash-grid">
+          <div class="dash-card">
+            <div class="pane-header">
+              <h3>Models Breakdown (gen_ai.chat)</h3>
+              <span class="pill pill-violet">Dashboards &gt; AI Agents &gt; Models</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="models-table">
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>Calls</th>
+                    <th>Avg Latency</th>
+                    <th>Input Tok</th>
+                    <th>Output Tok</th>
+                    <th>Cached Tok</th>
+                    <th>Est. Cost</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="dash-card">
+            <div class="pane-header">
+              <h3>Tools Diagnostics (gen_ai.execute_tool)</h3>
+              <span class="pill pill-cyan">Dashboards &gt; AI Agents &gt; Tools</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="tools-table">
+                <thead>
+                  <tr>
+                    <th>Tool Name</th>
+                    <th>Calls</th>
+                    <th>Errors</th>
+                    <th>Error Rate</th>
+                    <th>Avg Latency</th>
+                    <th>Max Latency</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="dash-card dash-card-full">
+            <div class="pane-header">
+              <h3>Captured Sentry Exception Events</h3>
+              <span class="pill pill-crimson" id="events-count-pill">0 issues</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="events-table">
+                <thead>
+                  <tr>
+                    <th>Exception Type</th>
+                    <th>Scenario / Mode</th>
+                    <th>Trace ID</th>
+                    <th>Diagnostic Message</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 4: CONVERSATIONS REPLAY -->
+      <div class="tab-panel" id="panel-conversations" role="tabpanel">
+        <div class="conv-layout">
+          <aside class="conv-list-pane">
+            <div class="pane-header">
+              <h3>Conversations (gen_ai.conversation.id)</h3>
+            </div>
+            <div class="conv-list" id="conv-list">
+              <div class="empty-state">No conversations tracked yet.</div>
+            </div>
+          </aside>
+          <div class="conv-replay-pane" id="conv-replay">
+            <div class="empty-state">Select a conversation on the left to inspect every prompt, raw tool payload, and contradiction audit.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>TraceForge v1.0.0 | Official sentry-sdk Agent Tracing (gen_ai.* OTel Semantic Conventions)</span>
+      <span>MIT License | Zero-Key Local AST Engine + OpenAI / Ollama / Live Sentry Cloud Relay</span>
+    </footer>
+  </div>
+
+  <script src="./static/app.js"></script>
+</body>
+</html>
