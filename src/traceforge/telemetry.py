@@ -13,6 +13,7 @@ Every trace emitted by TraceForge flows through the real `sentry-sdk` pipeline:
 from __future__ import annotations
 
 import gzip
+import json
 import threading
 import time
 from typing import Any
@@ -109,6 +110,29 @@ class DualSinkSentryTransport(Transport):
         }
         return url, headers
 
+    def _rewrite_envelope_for_live_dsn(self, raw_bytes: bytes, live_dsn: str) -> bytes:
+        """Rewrite local-relay envelope header (`dsn` & `trace.public_key`) to match live Sentry DSN.
+
+        Sentry Relay drops `span` v2 containers when DSC `trace.public_key` does not match
+        the target project's public key, even if `X-Sentry-Auth` is valid for error events.
+        """
+        nl = raw_bytes.find(b"\n")
+        if nl <= 0:
+            return raw_bytes
+        try:
+            header = json.loads(raw_bytes[:nl].decode("utf-8"))
+        except Exception:
+            return raw_bytes
+        if not isinstance(header, dict):
+            return raw_bytes
+        parsed = Dsn(live_dsn)
+        header["dsn"] = live_dsn
+        trace_hdr = header.get("trace")
+        if isinstance(trace_hdr, dict):
+            trace_hdr["public_key"] = parsed.public_key
+        new_hdr = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        return new_hdr + raw_bytes[nl:]
+
     def capture_envelope(self, envelope: Any) -> None:
         raw_bytes: bytes = envelope.serialize()
 
@@ -139,7 +163,8 @@ class DualSinkSentryTransport(Transport):
         if live_dsn:
             try:
                 url, headers = self._build_sentry_envelope_url(live_dsn)
-                gz_payload = gzip.compress(raw_bytes)
+                live_bytes = self._rewrite_envelope_for_live_dsn(raw_bytes, live_dsn)
+                gz_payload = gzip.compress(live_bytes)
                 resp = self._http_client.post(url, content=gz_payload, headers=headers)
                 with self._lock:
                     self._live_status["last_http_status"] = resp.status_code

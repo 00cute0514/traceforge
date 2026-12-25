@@ -169,6 +169,11 @@ def test_p0_1_cli_replay_and_web_api_live_dsn_loopback(tmp_path: Path) -> None:
             assert req["raw_body"][:2] == b"\x1f\x8b", "Payload must be genuinely gzip-compressed"
             assert "sentry_key=loopbackkey123" in req["x_sentry_auth"]
             parsed = parse_sentry_envelope(req["raw_body"], content_encoding="gzip")
+            # Verify DSC public_key and dsn were rewritten from local relay to live DSN
+            env_hdr = parsed["header"]
+            assert env_hdr.get("dsn") == dsn
+            if isinstance(env_hdr.get("trace"), dict):
+                assert env_hdr["trace"].get("public_key") == "loopbackkey123"
             for item in parsed["items"]:
                 if item["header"].get("type") == "span":
                     for sp in item["payload"].get("items") or []:
